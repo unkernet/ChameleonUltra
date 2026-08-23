@@ -9,6 +9,7 @@
 
 #ifdef NFC_MF1_FAST_SIM
 #include "mf1_crypto1.h"
+#include "crc_utils.h"
 #else
 #include "crypto1_helper.h"
 #endif
@@ -263,6 +264,54 @@ static uint8_t KeyInUse;
 static uint8_t AuthenticatedSector;
 static uint8_t m_data_block_buffer[MEM_BYTES_PER_BLOCK];
 
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+/* RX-streaming preprocesso. Consumes ready bytes as they land during RX airtime
+ * so the crypto1 work overlaps the air time instead of running entirely after RXFRAMEEND.
+ */
+static uint8_t m_rx_pre_consumed;
+static uint8_t m_rx_pre_cache[NFC_TAG_MF1_FRAME_SIZE];
+static uint16_t m_rx_pre_crc;
+
+static void nfc_tag_mf1_rx_stream_reset(void) {
+    m_rx_pre_consumed = 0;
+    m_rx_pre_crc = crc_14a_init();
+}
+
+static void nfc_tag_mf1_rx_stream_preprocess(const uint8_t *data, uint16_t ready_bits, bool is_final) {
+    (void)is_final;
+    uint16_t ready_decoded = ready_bits / 9;
+    bool authenticating = m_mf1_state == MF1_STATE_AUTHENTICATING;
+
+    if (ready_decoded > sizeof(m_rx_pre_cache)) {
+        ready_decoded = sizeof(m_rx_pre_cache);
+    }
+    if (ready_decoded <= m_rx_pre_consumed) {
+        return;
+    }
+    if (authenticating && ready_decoded < 4) {
+        return; // NR not fully in yet
+    }
+
+    uint8_t scratch[sizeof(m_rx_pre_cache)];
+    nfc_tag_14a_unwrap_frame(data, ready_decoded * 9, scratch, NULL);
+
+    if (authenticating && m_rx_pre_consumed < 4) {
+        Crypto1Auth(scratch);
+        m_rx_pre_consumed = 4;
+    }
+
+    for (uint8_t i = m_rx_pre_consumed; i < ready_decoded; i++) {
+        uint8_t b = scratch[i];
+        Crypto1ByteArray(&b, 1);
+        m_rx_pre_cache[i] = b;
+        if (!authenticating) {
+            m_rx_pre_crc = crc_14a_update(m_rx_pre_crc, b);
+        }
+    }
+    m_rx_pre_consumed = (uint8_t)ready_decoded;
+}
+#endif
+
 // MifareClassic crypto1 setup use fixed uid by cascade level
 #define UID_BY_CASCADE_LEVEL (m_shadow_coll_res.uid + (*m_shadow_coll_res.size - NFC_TAG_14A_UID_SINGLE_SIZE))
 
@@ -409,10 +458,11 @@ void nfc_tag_mf1_random_nonce(uint8_t nonce[4], bool isNested) {
     uint8_t prng_type = m_tag_information->config.prng_type;
     if (prng_type == 0) {
         // STATIC — always return same nonce (clone-card behaviour)
-        nonce[0] = 0x01;
-        nonce[1] = 0x02;
-        nonce[2] = 0x03;
-        nonce[3] = 0x04;
+        // 009080A2 is most popular static nonce
+        nonce[0] = 0x00;
+        nonce[1] = 0x90;
+        nonce[2] = 0x80;
+        nonce[3] = 0xA2;
     } else if (prng_type == 1) {
         // WEAK — real MFC LFSR, advance 32 clocks per call
         m_prng_state = prng_successor(m_prng_state, 32);
@@ -598,6 +648,11 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                                 break;
                             }
 
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                            nfc_tag_mf1_rx_stream_reset();
+                            nfc_tag_14a_set_rx_stream_cb(nfc_tag_mf1_rx_stream_preprocess);
+#endif
+
                             // Determine the last block number of the authenticated sector
                             AuthenticatedSector = blockToSector(BlockAuth);
                             uint8_t BlockEnd = sectorToBlock(AuthenticatedSector + 1) - 1;
@@ -643,6 +698,10 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                             m_tag_tx_buffer.tx_raw_buffer[2] = CardNonce[2];
                             m_tag_tx_buffer.tx_raw_buffer[3] = CardNonce[3];
 
+                            // Response is a random number to read the card reader
+                            // Kick off nT transmission FIRST
+                            nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, 4, false);
+
 #ifdef NFC_MF1_FAST_SIM
                             Crypto1Setup(
                                 // Select A or B secrets based on the current instruction type
@@ -663,8 +722,6 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                             // Set key flow
                             crypto1_word(pcs, bytes_to_num(UID_BY_CASCADE_LEVEL, 4) ^ bytes_to_num(CardNonce, 4), 0);
 #endif
-                            // Responsible for clear -scale random number to read the card reader
-                            nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, 4, false);
                             break;
                         }
                         case CMD_READ: {
@@ -735,7 +792,10 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
             if (szDataBits == 64) {
                 //NR + AR responded to the card reader
                 append_mf1_auth_log_step2(p_data, &p_data[4]);
-#ifdef NFC_MF1_FAST_SIM
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                memcpy(&p_data[4], &m_rx_pre_cache[4], 4);
+                nfc_tag_mf1_rx_stream_reset();
+#elif defined(NFC_MF1_FAST_SIM)
                 // Reader delivers an encrypted nonce. We use it to setup the crypto1 LFSR in nonlinear feedback mode. Furthermore it delivers an encrypted answer. Decrypt and check it
                 Crypto1Auth(&p_data[0]);
                 Crypto1ByteArray(&p_data[4], 4);
@@ -759,18 +819,28 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                     m_tag_tx_buffer.tx_raw_buffer[1] = CardResponse[1];
                     m_tag_tx_buffer.tx_raw_buffer[2] = CardResponse[2];
                     m_tag_tx_buffer.tx_raw_buffer[3] = CardResponse[3];
-                    //Encryption and calculation of the puppet school inspection
-#ifdef NFC_MF1_FAST_SIM
-                    Crypto1ByteArrayWithParity(m_tag_tx_buffer.tx_raw_buffer, m_tag_tx_buffer.tx_bit_parity, 4);
-#else
-                    mf_crypto1_encrypt(pcs, m_tag_tx_buffer.tx_raw_buffer, 4, m_tag_tx_buffer.tx_bit_parity);
-#endif
                     // The verification is successful, and you need to enter the state that has been successfully verified
                     m_mf1_state = MF1_STATE_AUTHENTICATED;
                     nfc_tag_14a_set_state(NFC_TAG_STATE_14A_PROPRIETARY);
+#if defined(NFC_MF1_FAST_TX) && defined(NFC_MF1_FAST_SIM)
+                    uint8_t *tx_buf = nfc_tag_14a_tx_buffer();
+                    const uint32_t total_bits = 4 * 9;
+                    memset(tx_buf, 0, (total_bits + 7) / 8);
+                    m_tag_tx_buffer.tx_frame_bit_size = Crypto1EncryptToFrame(
+                        tx_buf, m_tag_tx_buffer.tx_raw_buffer, 4, 0,
+                        NFC_MF1_FAST_TX, nfc_tag_14a_tx_bits_direct);
+#elif defined(NFC_MF1_FAST_SIM)
+                    memset(m_tag_tx_buffer.tx_warp_frame, 0, sizeof(m_tag_tx_buffer.tx_warp_frame));
+                    m_tag_tx_buffer.tx_frame_bit_size = Crypto1EncryptToFrame(
+                        m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_raw_buffer, 4, 0,
+                        0, NULL);
+                    nfc_tag_14a_tx_bits(m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_frame_bit_size);
+#else
+                    mf_crypto1_encrypt(pcs, m_tag_tx_buffer.tx_raw_buffer, 4, m_tag_tx_buffer.tx_bit_parity);
                     // Package, stitch the Qiqi school inspection, return
                     m_tag_tx_buffer.tx_frame_bit_size = nfc_tag_14a_wrap_frame(m_tag_tx_buffer.tx_raw_buffer, 32, m_tag_tx_buffer.tx_bit_parity, m_tag_tx_buffer.tx_warp_frame);
                     nfc_tag_14a_tx_bits(m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_frame_bit_size);
+#endif
                 } else {
                     // Temporary only stored verification failed logs
                     append_mf1_auth_log_step3(false);
@@ -788,13 +858,23 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
         case MF1_STATE_AUTHENTICATED: {
             if (szDataBits == 32) {
                 // In this state, all communication is encrypted.Therefore, we must first decrypt the data sent by the read head.
-#ifdef NFC_MF1_FAST_SIM
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                // Already decrypted in the background by the RX streaming preprocessor during RX airtime.
+                memcpy(p_data, m_rx_pre_cache, 4);
+                uint16_t rx_crc = m_rx_pre_crc;
+                nfc_tag_mf1_rx_stream_reset();
+#elif defined(NFC_MF1_FAST_SIM)
                 Crypto1ByteArray(p_data, 4);
 #else
                 mf_crypto1_decryptEx(pcs, p_data, 4, p_data);
 #endif
                 // After the decryption is completed, check whether the CRC is correct, and we must ensure that the data coming over is correct!
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                // CRC was accumulated byte-by-byte alongside decryption during RX airtime
+                if (rx_crc == 0) {
+#else
                 if (nfc_tag_14a_checks_crc(p_data, 4)) {
+#endif
                     switch (p_data[0]) {
                         case CMD_READ: {
                             // Save the block address of the current operation
@@ -836,18 +916,28 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                                 }
                             }
 
+#if defined(NFC_MF1_FAST_TX) && defined(NFC_MF1_FAST_SIM)
+                            uint8_t *tx_buf = nfc_tag_14a_tx_buffer();
+                            const uint32_t total_bits = NFC_TAG_MF1_FRAME_SIZE * 9;
+                            memset(tx_buf, 0, (total_bits + 7) / 8);
+                            m_tag_tx_buffer.tx_frame_bit_size = Crypto1EncryptToFrame(
+                                tx_buf, m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_FRAME_SIZE, NFC_TAG_MF1_DATA_SIZE,
+                                NFC_MF1_FAST_TX, nfc_tag_14a_tx_bits_direct);
+#elif defined(NFC_MF1_FAST_SIM)
+                            memset(m_tag_tx_buffer.tx_warp_frame, 0, sizeof(m_tag_tx_buffer.tx_warp_frame));
+                            m_tag_tx_buffer.tx_frame_bit_size = Crypto1EncryptToFrame(
+                                m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_FRAME_SIZE,
+                                NFC_TAG_MF1_DATA_SIZE, 0, NULL);
+                            nfc_tag_14a_tx_bits(m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_frame_bit_size);
+#else
                             // In any case, the data of the reply must be calculated CRC
                             nfc_tag_14a_append_crc(m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_DATA_SIZE);
-                            // Reply and calculate the coupling school inspection to reply to the card reader
-#ifdef NFC_MF1_FAST_SIM
-                            Crypto1ByteArrayWithParity(m_tag_tx_buffer.tx_raw_buffer, m_tag_tx_buffer.tx_bit_parity, NFC_TAG_MF1_FRAME_SIZE);
-#else
                             mf_crypto1_encrypt(pcs, m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_FRAME_SIZE, m_tag_tx_buffer.tx_bit_parity);
-#endif
                             // Combined Qiqi School Check Data Frame
                             m_tag_tx_buffer.tx_frame_bit_size = nfc_tag_14a_wrap_frame(m_tag_tx_buffer.tx_raw_buffer, 144, m_tag_tx_buffer.tx_bit_parity, m_tag_tx_buffer.tx_warp_frame);
                             // Start sending
                             nfc_tag_14a_tx_bits(m_tag_tx_buffer.tx_warp_frame, m_tag_tx_buffer.tx_frame_bit_size);
+#endif
                             return;
                         }
                         case CMD_WRITE: {
@@ -1075,13 +1165,23 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
             //It is currently in a state machine, we need to ensure that the received data is sufficient length
             if (szDataBits == 144) {
                 // Decrypted the 16 -byte to be written in data and 2 -byte CRCA
-#ifdef NFC_MF1_FAST_SIM
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                // Already decrypted in the background by the RX streaming preprocessor during RX airtime
+                memcpy(p_data, m_rx_pre_cache, 18);
+                uint16_t rx_crc = m_rx_pre_crc;
+                nfc_tag_mf1_rx_stream_reset();
+#elif defined(NFC_MF1_FAST_SIM)
                 Crypto1ByteArray(p_data, NFC_TAG_MF1_FRAME_SIZE);
 #else
                 mf_crypto1_decryptEx(pcs, p_data, NFC_TAG_MF1_FRAME_SIZE, p_data);
 #endif
                 //The CRC that checks the data, ensure that the data received again is correct
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+                // CRC was accumulated byte-by-byte alongside decryption during RX airtime
+                if (rx_crc == 0) {
+#else
                 if (nfc_tag_14a_checks_crc(p_data, NFC_TAG_MF1_FRAME_SIZE)) {
+#endif
                     // Do not judge the current writing mode here to control the writing mode
                     if (m_tag_information->config.mode_block_write == NFC_TAG_MF1_WRITE_DENIED) {
                         // Under this mode directly reject operation
@@ -1227,6 +1327,11 @@ void nfc_tag_mf1_reset_handler() {
     m_mf1_state = MF1_STATE_UNAUTHENTICATED;
     m_gen1a_state = GEN1A_STATE_DISABLE;
     nfc_tag_14a_set_state(NFC_TAG_STATE_14A_IDLE);
+
+#if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
+    nfc_tag_14a_clear_rx_stream_cb();
+    nfc_tag_mf1_rx_stream_reset();
+#endif
 
 #ifndef NFC_MF1_FAST_SIM
     // Must to reset pcs handler

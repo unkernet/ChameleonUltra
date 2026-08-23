@@ -100,6 +100,13 @@ typedef void (*nfc_tag_14a_tx_sniff_cb_t)(const uint8_t *data, uint16_t szBits);
 void nfc_tag_14a_set_tx_sniff_cb(nfc_tag_14a_tx_sniff_cb_t cb);
 void nfc_tag_14a_clear_tx_sniff_cb(void);
 
+/* RX streaming decrypt callback — fires during RX airtime.
+ * Runs in ISR context — keep short. */
+typedef void (*nfc_tag_14a_rx_stream_cb_t)(const uint8_t *data, uint16_t ready_bits, bool is_final);
+
+void nfc_tag_14a_set_rx_stream_cb(nfc_tag_14a_rx_stream_cb_t cb);
+void nfc_tag_14a_clear_rx_stream_cb();
+
 /* Passive sniff mode: when true, suppresses all CU anticollision responses
  * (ATQA, UID, SAK) so the CU does not collide with real cards in the field.
  * Enable before starting a sniff session, disable on completion. */
@@ -133,6 +140,11 @@ void nfc_tag_14a_set_state(nfc_tag_14a_state_t state);
 void nfc_tag_14a_tx_bytes(uint8_t *data, uint32_t bytes, bool appendCrc);
 void nfc_tag_14a_tx_bits(uint8_t *data, uint32_t bits);
 void nfc_tag_14a_tx_nbit(uint8_t data, uint32_t bits);
+
+// Direct access to the peripheral tx buffer
+uint8_t *nfc_tag_14a_tx_buffer();
+// Start TX of bits from the buffer returned by nfc_tag_14a_tx_buffer()
+void nfc_tag_14a_tx_bits_direct(uint32_t bits);
 
 // Determine whether it is an effective UID length
 bool is_valid_uid_size(uint8_t uid_length);
