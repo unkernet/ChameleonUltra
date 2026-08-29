@@ -261,7 +261,7 @@ static uint8_t CardResponse[4];
 static uint8_t ReaderResponse[4];
 static uint8_t CurrentAddress;
 static uint8_t KeyInUse;
-static uint8_t AuthenticatedSector;
+static uint8_t AuthenticatedSector = 0xff;
 static uint8_t m_data_block_buffer[MEM_BYTES_PER_BLOCK];
 
 #if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)
@@ -454,15 +454,22 @@ uint8_t nfc_tag_mf1_get_prng_type(void) {
  * @param nonce     4-byte nonce output buffer
  * @param isNested  true if this is a nested authentication
      */
-void nfc_tag_mf1_random_nonce(uint8_t nonce[4], bool isNested) {
+void nfc_tag_mf1_random_nonce(uint8_t nonce[4], bool isNested, uint8_t keyType) {
     uint8_t prng_type = m_tag_information->config.prng_type;
     if (prng_type == 0) {
         // STATIC — always return same nonce (clone-card behaviour)
-        // 009080A2 is most popular static nonce
-        nonce[0] = 0x00;
-        nonce[1] = 0x90;
-        nonce[2] = 0x80;
-        nonce[3] = 0xA2;
+        // 009080A2 and 01200145 is most popular static nonces
+        if (keyType) { // Key B, 01200145
+            nonce[0] = 0x01;
+            nonce[1] = 0x20;
+            nonce[2] = 0x01;
+            nonce[3] = 0x45;
+        } else { // Key A, 009080A2
+            nonce[0] = 0x00;
+            nonce[1] = 0x90;
+            nonce[2] = 0x80;
+            nonce[3] = 0xA2;
+        }
     } else if (prng_type == 1) {
         // WEAK — real MFC LFSR, advance 32 clocks per call
         m_prng_state = prng_successor(m_prng_state, 32);
@@ -596,43 +603,113 @@ void mf1_response_4bit_auto_encrypt(uint8_t value) {
 #endif
 }
 
-/** @brief MF1 status machine
+/** @brief MF1 state machine
  * @param data      From reading head data
  * @param szBits    length of data
  * @param state     Finite State Machine
  */
 void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
-    //Special instructions, such as compatible with MiFare Gen1a label
+    // Special instructions, such as compatible with MiFare Gen1a label
     if (szDataBits <= 8) {
         // Only when the Gen1A mode is enabled, the response of the back door instruction is allowed
-        if (m_tag_information->config.mode_gen1a_magic) {
-            if (szDataBits == 7 && p_data[0] == CMD_CHINESE_UNLOCK) {
-                // The first step back door card verification
-                // NRF_LOG_INFO("MIFARE_MAGICWUPC1 received.\n");
-                m_gen1a_state = GEN1A_STATE_UNLOCKING;
-                nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
-            } else if (szDataBits == 8 && p_data[0] == CMD_CHINESE_UNLOCK_RW) {
-                // The second back door card verification
-                if (m_gen1a_state == GEN1A_STATE_UNLOCKING) {
-                    // NRF_LOG_INFO("MIFARE_MAGICWUPC2 received.\n");
-                    nfc_tag_14a_set_state(NFC_TAG_STATE_14A_ACTIVE);    //Update the status machine of the external 14A
-                    m_gen1a_state = GEN1A_STATE_UNLOCKED_RW_WAIT;       // Update the Gen1A status machine
-                    m_mf1_state = MF1_STATE_UNAUTHENTICATED;                     // Update MF1 status machine
-                    nfc_tag_14a_tx_nbit(ACK_VALUE, 4);     //Reply to the card reader Gen1a label unlock the back door success
+        if (m_tag_information->config.mode_gen1a_magic && szDataBits == 7 && p_data[0] == CMD_CHINESE_UNLOCK
+            && (nfc_tag_14a_get_state() == NFC_TAG_STATE_14A_IDLE || nfc_tag_14a_get_state() == NFC_TAG_STATE_14A_HALTED)
+        ) {
+            // The first step back door card verification
+            // NRF_LOG_INFO("MIFARE_MAGICWUPC1 received.\n");
+            nfc_tag_14a_set_state(NFC_TAG_STATE_14A_ACTIVE);  // Update the state machine of the external 14A
+            m_gen1a_state = GEN1A_STATE_UNLOCKING;
+            nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
+        } else if (szDataBits == 8 && m_gen1a_state == GEN1A_STATE_UNLOCKING && p_data[0] == CMD_CHINESE_UNLOCK_RW) {
+            // The second back door card verification
+            // NRF_LOG_INFO("MIFARE_MAGICWUPC2 received.\n");
+            m_gen1a_state = GEN1A_STATE_UNLOCKED_RW_WAIT;     // Update the Gen1A state machine
+            m_mf1_state = MF1_STATE_UNAUTHENTICATED;          // Update MF1 state machine
+            nfc_tag_14a_tx_nbit(ACK_VALUE, 4);                // Reply to the card reader Gen1a label unlock the back door success
 #ifndef NFC_MF1_FAST_SIM
-                    crypto1_deinit(pcs);                                // Reset crypto1 handler
+            crypto1_deinit(pcs);                              // Reset crypto1 handler
 #endif
-                } else {
-                    m_gen1a_state = GEN1A_STATE_DISABLE;                // If you find that you have not taken the first step, directly reset the Gen1a status machine
-                }
-            }
+        } else {
+            nfc_tag_mf1_reset_handler();                      // Reset the state machine
         }
         // Remember, no matter what the byte frame is processed here, it will end directly after processing
         // Do not transfer non -byte frames to the logic below
         return;
     }
 
-    // Processing MiFare's status machine
+    // Processing Gen1A state machine
+    if (m_gen1a_state != GEN1A_STATE_DISABLE) {
+        switch (m_gen1a_state) {
+            case GEN1A_STATE_UNLOCKING: {
+                // Only 8 bit CMD_CHINESE_UNLOCK_RW allowed in this state
+                nfc_tag_mf1_reset_handler();
+                break;
+            }
+            case GEN1A_STATE_UNLOCKED_RW_WAIT: {
+                if (szDataBits == 32) {
+                    if (nfc_tag_14a_checks_crc(p_data, 4)) {
+                        switch (p_data[0]) {
+                            case CMD_READ: {
+                                CurrentAddress = p_data[1];
+                                if (check_block_max_overflow(CurrentAddress)) {
+                                    nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                                    break;
+                                }
+                                memcpy(m_tag_tx_buffer.tx_raw_buffer, m_tag_information->memory[CurrentAddress], NFC_TAG_MF1_DATA_SIZE);
+                                nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_DATA_SIZE, true);
+                                break;
+                            }
+                            case CMD_WRITE: {
+                                CurrentAddress = p_data[1];
+                                if (check_block_max_overflow(CurrentAddress)) {
+                                    nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                                    break;
+                                }
+                                m_gen1a_state = GEN1A_STATE_WRITING;
+                                // Responsive ACK, let the read head continue the next step data to come over
+                                nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
+                                break;
+                            }
+                            default: {
+                                nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                                nfc_tag_mf1_reset_handler();
+                                break;
+                            }
+                        }
+                    } else {
+                        nfc_tag_14a_tx_nbit(NAK_CRC_PARITY_ERROR_TBIV, 4);
+                        nfc_tag_mf1_reset_handler();
+                    }
+                }
+                break;
+            }
+            case GEN1A_STATE_WRITING: {
+                if (szDataBits == 144) {
+                    if (nfc_tag_14a_checks_crc(p_data, NFC_TAG_MF1_FRAME_SIZE)) {
+                        // The data verification passes, we need to put the data sent in RAM
+                        memcpy(m_tag_information->memory[CurrentAddress], p_data, NFC_TAG_MF1_DATA_SIZE);
+                        // Restore the Gen1A special state machine for waiting operation status
+                        m_gen1a_state = GEN1A_STATE_UNLOCKED_RW_WAIT;
+                        // Reply to read head ACK, complete the writing operation
+                        nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
+                    } else {
+                        // The transmitted CRC verification is abnormal, and you cannot continue writing
+                        nfc_tag_14a_tx_nbit(NAK_CRC_PARITY_ERROR_TBIV, 4);
+                        nfc_tag_mf1_reset_handler();
+                    }
+                }
+                break;
+            }
+            default: {
+                // Unknown state
+                NRF_LOG_INFO("Unknown GEN1A State");
+                break;
+            }
+        }
+        return;
+    }
+
+    // Processing MiFare's state machine
     switch (m_mf1_state) {
         case MF1_STATE_UNAUTHENTICATED: {    // Unparalleled state, communication is open
             if (szDataBits == 32) {    // 32 -bit, may be instructions
@@ -664,7 +741,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                             m_tag_trailer_info = (nfc_tag_mf1_trailer_info_t *)m_tag_information->memory[BlockEnd];
 
                             // Generate random number
-                            nfc_tag_mf1_random_nonce(CardNonce, false);
+                            nfc_tag_mf1_random_nonce(CardNonce, false, p_data[0] & 1);
 
                             // Calculate the card reader in advance according to the card random number
                             for (uint8_t i = 0; i < sizeof(ReaderResponse); i++) {
@@ -724,32 +801,6 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
 #endif
                             break;
                         }
-                        case CMD_READ: {
-                            // I received a block -related reading instruction without verification.
-                            if (m_gen1a_state == GEN1A_STATE_UNLOCKED_RW_WAIT) {
-                                CurrentAddress = p_data[1];
-                                memcpy(m_tag_tx_buffer.tx_raw_buffer, m_tag_information->memory[CurrentAddress], NFC_TAG_MF1_DATA_SIZE);
-                                nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, NFC_TAG_MF1_DATA_SIZE, true);
-                            } else {
-                                nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
-                                nfc_tag_mf1_reset_handler();
-                            }
-                            break;
-                        }
-                        case CMD_WRITE: {
-                            // Explanation
-                            if (m_gen1a_state == GEN1A_STATE_UNLOCKED_RW_WAIT) {
-                                //Save the block and update status machine to be written
-                                CurrentAddress = p_data[1];
-                                m_gen1a_state = GEN1A_STATE_WRITING;
-                                // Responsive ACK, let the read head continue the next step data to come over
-                                nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
-                            } else {
-                                nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
-                                nfc_tag_mf1_reset_handler();
-                            }
-                            break;
-                        }
                         default: {
                             // When the state is not verified, read and write cards directly when the back door mode is turned on
                             // In addition to initiating verification instructions, the others can do nothing
@@ -765,25 +816,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                     return;
                 }
             } else {
-                if (szDataBits == 144 && m_gen1a_state == GEN1A_STATE_WRITING) {
-                    // Determine that we are written into the block operation under the Gen1a mode
-                    if (nfc_tag_14a_checks_crc(p_data, NFC_TAG_MF1_FRAME_SIZE)) {
-                        // The data verification passes, we need to put the data sent in RAM
-                        memcpy(m_tag_information->memory[CurrentAddress], p_data, NFC_TAG_MF1_DATA_SIZE);
-                        // Restore the Gen1A special state machine for waiting operation status
-                        m_gen1a_state = GEN1A_STATE_UNLOCKED_RW_WAIT;
-                        // Reply to read head ACK, complete the writing operation
-                        nfc_tag_14a_tx_nbit(ACK_VALUE, 4);
-                    } else {
-                        // The transmitted CRC verification is abnormal, and you cannot continue writing
-                        nfc_tag_14a_tx_nbit(NAK_CRC_PARITY_ERROR_TBIV, 4);
-                        nfc_tag_mf1_reset_handler();
-                    }
-                } else {
-                    // If you wait for the instruction status to the non -4BYTE instruction, it is considered abnormal
-                    // At this time, you need to reset the state machine
-                    nfc_tag_mf1_reset_handler();
-                }
+                nfc_tag_mf1_reset_handler();
             }
             break;
         }
@@ -844,12 +877,12 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                 } else {
                     // Temporary only stored verification failed logs
                     append_mf1_auth_log_step3(false);
-                    // Verification failure, reset the status machine
+                    // Verification failure, reset the state machine
                     nfc_tag_mf1_reset_handler();
                 }
             } else {
                 // The length of the data sent by the reading head during the verification process is wrong, it must be a problem
-                // We can only reset the status machine and wait for the operation instructions to re -initiate
+                // We can only reset the state machine and wait for the operation instructions to re -initiate
                 nfc_tag_mf1_reset_handler();
             }
             break;
@@ -1059,7 +1092,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                             m_tag_trailer_info = (nfc_tag_mf1_trailer_info_t *)m_tag_information->memory[BlockEnd];
 
                             // Generate random number
-                            nfc_tag_mf1_random_nonce(CardNonce, true);
+                            nfc_tag_mf1_random_nonce(CardNonce, true, p_data[0] & 1);
 
                             // Calculate the card reader response based on the card random number
                             for (uint8_t i = 0; i < sizeof(ReaderResponse); i++) {
@@ -1153,7 +1186,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                     break;
                 }
             } else {
-                // It has been verified that the secrets are idle but did not receive the normal 4BYTE instructions, we need to reset the status machine
+                // It has been verified that the secrets are idle but did not receive the normal 4BYTE instructions, we need to reset the state machine
                 nfc_tag_mf1_reset_handler();
                 break;
             }
@@ -1326,6 +1359,7 @@ nfc_tag_14a_coll_res_reference_t *get_saved_mifare_coll_res() {
 void nfc_tag_mf1_reset_handler() {
     m_mf1_state = MF1_STATE_UNAUTHENTICATED;
     m_gen1a_state = GEN1A_STATE_DISABLE;
+    AuthenticatedSector = 0xff;
     nfc_tag_14a_set_state(NFC_TAG_STATE_14A_IDLE);
 
 #if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)

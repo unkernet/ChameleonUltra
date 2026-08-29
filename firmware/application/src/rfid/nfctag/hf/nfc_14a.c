@@ -850,6 +850,9 @@ void nfc_tag_14a_event_callback(nrfx_nfct_evt_t const *p_event) {
 void nfc_tag_14a_set_state(nfc_tag_14a_state_t state) {
     m_tag_state_14a = state;
 }
+nfc_tag_14a_state_t nfc_tag_14a_get_state() {
+    return m_tag_state_14a;
+}
 
 /**
  * 14A processor registration function
