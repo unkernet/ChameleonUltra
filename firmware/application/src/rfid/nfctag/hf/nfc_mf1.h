@@ -47,7 +47,10 @@ typedef enum {
     MF1_STATE_WRITE,
     MF1_STATE_INCREMENT,
     MF1_STATE_DECREMENT,
-    MF1_STATE_RESTORE
+    MF1_STATE_RESTORE,
+
+    MF1_STATE_FUDAN_HALT, // Special Fudan state
+    MF1_STATE_FUDAN_ACTIVE
 } nfc_tag_mf1_std_state_machine_t;
 
 // MF1 configuration

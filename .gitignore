@@ -713,3 +713,8 @@ software/script/nonces.bin
 firmware/compile_commands.json
 firmware/application/compile_commands.json
 software/src/target_arch_detect.c
+software/src/_deps
+software/src/CMakeFiles
+software/src/CMakeCache.txt
+software/src/Makefile
+software/src/cmake_install.cmake

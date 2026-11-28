@@ -637,6 +637,30 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
 #ifndef NFC_MF1_FAST_SIM
             crypto1_deinit(pcs);                              // Reset crypto1 handler
 #endif
+        } else if (szDataBits == 7 && p_data[0] == 0x50) {
+            // Spacial Fudan state
+            m_mf1_state = MF1_STATE_FUDAN_HALT;
+            nfc_tag_14a_set_state(NFC_TAG_STATE_14A_PROPRIETARY);
+        } else if (szDataBits == 7 && m_mf1_state == MF1_STATE_FUDAN_HALT && (p_data[0] == NFC_TAG_14A_CMD_REQA ||  p_data[0] == NFC_TAG_14A_CMD_WUPA)) {
+            // todo: read atqa from nfc_14a m_tag_handler
+            m_tag_tx_buffer.tx_raw_buffer[0] = 0x04;
+            m_tag_tx_buffer.tx_raw_buffer[1] = 0x00;
+            nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, 2, false);
+            m_mf1_state = MF1_STATE_FUDAN_ACTIVE;
+        } else if (m_mf1_state == MF1_STATE_FUDAN_HALT) {
+            // 40(7) or other short frames while we emulate an IDLE tag: a real tag ignores them and
+            // keeps waiting for REQA/WUPA. Do NOT reset here, otherwise the following REQA is served by
+            // the normal 14A path and the probe SELECT would be answered.
+        } else if (m_mf1_state == MF1_STATE_FUDAN_ACTIVE) {
+            // The reader skipped the probe SELECT. Behave like a freshly power-cycled tag:
+            // reset, and if this is REQA/WUPA answer ATQA and continue with the normal anticollision path.
+            nfc_tag_mf1_reset_handler();
+            if (szDataBits == 7 && (p_data[0] == NFC_TAG_14A_CMD_REQA || p_data[0] == NFC_TAG_14A_CMD_WUPA)) {
+                m_tag_tx_buffer.tx_raw_buffer[0] = 0x04;
+                m_tag_tx_buffer.tx_raw_buffer[1] = 0x00;
+                nfc_tag_14a_tx_bytes(m_tag_tx_buffer.tx_raw_buffer, 2, false);
+                nfc_tag_14a_set_state(NFC_TAG_STATE_14A_READY);
+            }
         } else {
             nfc_tag_mf1_reset_handler();                      // Reset the state machine
         }
@@ -812,7 +836,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                         default: {
                             // When the state is not verified, read and write cards directly when the back door mode is turned on
                             // In addition to initiating verification instructions, the others can do nothing
-                            nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                            // nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
                             nfc_tag_mf1_reset_handler();
                             break;
                         }
@@ -1181,7 +1205,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                                 nfc_tag_mf1_reset_handler();
                                 nfc_tag_14a_set_state(NFC_TAG_STATE_14A_HALTED);
                             } else {
-                                mf1_response_4bit_auto_encrypt(NAK_INVALID_OPERATION_TBIV);
+                                // mf1_response_4bit_auto_encrypt(NAK_INVALID_OPERATION_TBIV);
                                 nfc_tag_mf1_reset_handler();
                             }
                             break;
@@ -1189,7 +1213,7 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
                         default: {
                             // If you read your hair, you don't know what ghost instructions, we can't handle it,
                             // Therefore, the task is abnormal, and the status needs to be reset, and the response to the reading head will not support this instruction
-                            mf1_response_4bit_auto_encrypt(NAK_INVALID_OPERATION_TBIV);
+                            // mf1_response_4bit_auto_encrypt(NAK_INVALID_OPERATION_TBIV);
                             nfc_tag_mf1_reset_handler();
                             break;
                         }
@@ -1324,6 +1348,17 @@ void nfc_tag_mf1_state_handler(uint8_t *p_data, uint16_t szDataBits) {
             break;
         }
 
+        case MF1_STATE_FUDAN_HALT: {
+            // Ignore all
+            break;
+        }
+        case MF1_STATE_FUDAN_ACTIVE: {
+            // First byte frame after 50(7)+REQA: this is the probe SELECT that real tags ignore
+            // (il-issue/analysis.md). Stay silent and behave like a power-cycled tag afterwards:
+            // 14A -> IDLE, so the next REQA gets ATQA from the normal path and the next SELECT a SAK.
+            nfc_tag_mf1_reset_handler();
+            break;
+        }
         default: {
             // Unknown state?This will never happen, unless the developer has a problem with the brain!
             NRF_LOG_INFO("Unknown MF1 State");
@@ -1374,7 +1409,7 @@ nfc_tag_14a_coll_res_reference_t *get_saved_mifare_coll_res() {
 void nfc_tag_mf1_reset_handler() {
     m_mf1_state = MF1_STATE_UNAUTHENTICATED;
     m_gen1a_state = GEN1A_STATE_DISABLE;
-    AuthenticatedSector = 0xff;
+    AuthenticatedSector = 0xFF;
     nfc_tag_14a_set_state(NFC_TAG_STATE_14A_IDLE);
 
 #if defined(NFC_MF1_FAST_RX) && defined(NFC_MF1_FAST_SIM)

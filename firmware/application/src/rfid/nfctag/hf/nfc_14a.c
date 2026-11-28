@@ -457,7 +457,7 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
         bool isWUPA = (p_data[0] == NFC_TAG_14A_CMD_WUPA);
         // The trigger conditions are: REQA response in non -Halt mode
         // Temporary through: Wupa response in non -choice state, no matter what state is in the state, you can use the Wupa instruction to wake up
-        if ((szDataBits == 7) && ((isREQA && m_tag_state_14a != NFC_TAG_STATE_14A_HALTED) || isWUPA)) {
+        if ((szDataBits == 7) && ((isREQA && m_tag_state_14a != NFC_TAG_STATE_14A_HALTED) || isWUPA) && m_tag_state_14a != NFC_TAG_STATE_14A_PROPRIETARY) {
             // Received 7-bit command (REQA or WUPA) while the tag is active — reset state machine
             if (m_tag_state_14a != NFC_TAG_STATE_14A_IDLE && m_tag_state_14a != NFC_TAG_STATE_14A_HALTED) {
                 nfc_tag_14a_clear_rx_stream_cb();
@@ -487,7 +487,7 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
             // Normal communication process will not have N bits of frames, because it is the anti -conflict frame used in the 14A protocol for BIT
             // So you can handle this protocol frame separately here to realize the tag similar to the UID back door card (Chinese Magic)
             // Note that if we find REQA or WUPA, we will not repeat the processing (only the special ratio special frame)
-            if ((!isREQA && !isWUPA) && m_tag_handler.cb_state != NULL) {
+            if (m_tag_handler.cb_state != NULL) {
                 // If the 7bit processor is registered and successfully processed this command, the state machine update is completed
                 m_tag_handler.cb_state(p_data, szDataBits);
                 return;
@@ -654,7 +654,8 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
                         // Back to ATS data according to FSD, FSD is the largest frame size supported by PCD. After removing CRC, it is the actual data frame size support
                         nfc_tag_14a_tx_bytes(auto_coll_res->ats->data, len, true);
                     } else {
-                        nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                        // nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
+                        // ignore
                     }
                     // After handling the explicitly sending RATS instructions outside the outside, wait directly for the next round of communication
                     return;
